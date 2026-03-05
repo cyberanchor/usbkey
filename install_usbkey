@@ -1,5 +1,5 @@
 #!/bin/bash
-# usbkey install v4.0 for mkinitcpio
+# usbkey install v4.1 for mkinitcpio
 # /etc/initcpio/install/usbkey
 
 build() {
@@ -30,5 +30,5 @@ build() {
 }
 
 help() {
-    echo "Hardened LUKS unlock via USB keyfile with nuke-on-fail v4.0"
+    echo "LUKS unlock via USB keyfile with nuke-on-fail v4.1"
 }
