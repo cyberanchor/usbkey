@@ -1,7 +1,5 @@
 #!/usr/bin/ash
-# usbkey hook v4.0-debug for mkinitcpio
-# MAXIMUM VERBOSITY — every step logged
-# Use for troubleshooting only, replace with release version after testing
+# usbkey hook v4.1-debug for mkinitcpio
 
 _VER="4.1-debug"
 
