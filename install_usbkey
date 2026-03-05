@@ -1,0 +1,34 @@
+#!/bin/bash
+# usbkey install v4.0 for mkinitcpio
+# /etc/initcpio/install/usbkey
+
+build() {
+    # Binaries required by the hook
+    add_binary cryptsetup
+    add_binary blkid
+    add_binary mount
+    add_binary umount
+    add_binary stty
+    add_binary dd
+    add_binary readlink
+    add_binary awk
+
+    # Device-mapper (replaces encrypt hook dependency)
+    add_module dm-crypt
+    add_module dm-mod
+
+    # FAT32 USB support
+    add_module vfat
+    add_module fat
+    add_module nls_cp437
+    add_module nls_iso8859-1
+
+    # USB mass storage
+    add_module usb_storage
+
+    add_runscript
+}
+
+help() {
+    echo "Hardened LUKS unlock via USB keyfile with nuke-on-fail v4.0"
+}

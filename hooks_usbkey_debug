@@ -1,0 +1,389 @@
+#!/usr/bin/ash
+# usbkey hook v4.0-debug for mkinitcpio
+# MAXIMUM VERBOSITY — every step logged
+# Use for troubleshooting only, replace with release version after testing
+
+_VER="4.1-debug"
+
+# -- Config --
+_LABELS="VIDEO_USB1 BACKUP_USB2"
+_KEYFILES="DSC_0001.jpg IMG_0042.jpg"
+_UUID="YOUR-LUKS-UUID-HERE"
+
+_USB_WAIT=10
+_UUID_WAIT=5
+_PASS_TRIES=3
+_CONFIRM_SEC=10
+_CONFIRM_KEYS=3
+
+_log() { echo "[usbkey] $1"; }
+
+_halt() {
+    _log "HALT — system stopped"
+    _log "HALT — reboot or power off required"
+    while :; do sleep 3600; done
+}
+
+_wipe() {
+    local dev="$1" reason="$2"
+    _log "WIPE: reason=$reason dev=$dev"
+    _log "WIPE: checking device exists"
+    if [ -b "$dev" ]; then
+        _log "WIPE: $dev is block device OK"
+    else
+        _log "WIPE: $dev NOT a block device, abort wipe"
+        _halt
+    fi
+    _log "WIPE: checking isLuks"
+    if cryptsetup isLuks "$dev" 2>/dev/null; then
+        _log "WIPE: confirmed LUKS, erasing"
+    else
+        _log "WIPE: not LUKS or already erased"
+        _halt
+    fi
+    cryptsetup luksErase --batch-mode "$dev"
+    local rc=$?
+    _log "WIPE: luksErase rc=$rc"
+    if [ "$rc" -eq 0 ]; then
+        _log "WIPE: SUCCESS — keyslots destroyed"
+    else
+        _log "WIPE: FAILED rc=$rc — header may be intact"
+    fi
+    umount /keyusb 2>/dev/null
+    _halt
+}
+
+_confirm() {
+    local needed="$_CONFIRM_KEYS" timeout="$_CONFIRM_SEC"
+    local count=0 elapsed=0 key=""
+
+    _log "confirm: needed=$needed timeout=${timeout}s"
+
+    # Check input devices
+    local has_input=0 input_count=0
+    if [ -d /sys/class/input ]; then
+        for ev in /sys/class/input/event*; do
+            if [ -e "$ev" ]; then
+                has_input=1
+                input_count=$((input_count + 1))
+            fi
+        done
+    fi
+    _log "confirm: input devices found=$input_count"
+
+    if [ "$has_input" -eq 0 ]; then
+        _log "confirm: WARN no input devices"
+        _log "confirm: SKIP (keyboard driver may be missing)"
+        return 0
+    fi
+
+    _log "confirm: press $needed keys within ${timeout}s"
+
+    local stty_save=""
+    stty_save=$(stty -g 2>/dev/null) || true
+    _log "confirm: stty saved=${#stty_save} chars"
+    stty -icanon -echo min 0 time 0 2>/dev/null || true
+    _log "confirm: terminal set to raw"
+
+    while [ "$elapsed" -lt "$timeout" ] && [ "$count" -lt "$needed" ]; do
+        local left=$((timeout - elapsed))
+        printf "\r[usbkey] confirm: %d/%d (%ds) " "$count" "$needed" "$left"
+
+        key=""
+        if read -t 1 -n 1 key 2>/dev/null; then
+            :
+        else
+            key=$(dd bs=1 count=1 2>/dev/null) || true
+            sleep 1
+        fi
+        if [ -n "$key" ]; then
+            count=$((count + 1))
+            _log "confirm: keypress $count/$needed"
+        fi
+        elapsed=$((elapsed + 1))
+    done
+
+    if [ -n "$stty_save" ]; then
+        stty "$stty_save" 2>/dev/null || true
+        _log "confirm: stty restored from saved"
+    else
+        stty icanon echo 2>/dev/null || true
+        _log "confirm: stty set to icanon echo (no saved state)"
+    fi
+    echo ""
+
+    if [ "$count" -ge "$needed" ]; then
+        _log "confirm: OK ($count/$needed)"
+        return 0
+    fi
+    _log "confirm: TIMEOUT ($count/$needed)"
+    return 1
+}
+
+_find_luks() {
+    local dev_path="/dev/disk/by-uuid/$_UUID"
+    local w=0
+
+    _log "luks: looking for UUID=$_UUID"
+    _log "luks: symlink path=$dev_path"
+
+    while [ "$w" -lt "$_UUID_WAIT" ]; do
+        if [ -L "$dev_path" ]; then
+            _log "luks: symlink found at attempt $w"
+            break
+        fi
+        w=$((w + 1))
+        _log "luks: waiting ($w/${_UUID_WAIT})"
+        sleep 1
+    done
+
+    if [ ! -L "$dev_path" ]; then
+        _log "luks: UUID NOT FOUND after ${_UUID_WAIT}s"
+        _log "luks: listing /dev/disk/by-uuid/:"
+        ls -la /dev/disk/by-uuid/ 2>&1 | while read line; do _log "luks:   $line"; done
+        return 1
+    fi
+
+    _REAL_DEV=$(readlink -f "$dev_path" 2>/dev/null)
+    _log "luks: resolved to $_REAL_DEV"
+
+    if [ -z "$_REAL_DEV" ]; then
+        _log "luks: readlink returned empty"
+        return 1
+    fi
+    if [ ! -b "$_REAL_DEV" ]; then
+        _log "luks: $_REAL_DEV not a block device"
+        return 1
+    fi
+    _log "luks: block device OK"
+
+    if ! cryptsetup isLuks "$_REAL_DEV" 2>/dev/null; then
+        _log "luks: $_REAL_DEV is NOT LUKS"
+        return 1
+    fi
+
+    local ltype="LUKS1"
+    cryptsetup isLuks --type luks2 "$_REAL_DEV" 2>/dev/null && ltype="LUKS2"
+    _log "luks: $_REAL_DEV ($ltype)"
+
+    # Dump key info
+    _log "luks: keyslots info:"
+    cryptsetup luksDump "$_REAL_DEV" 2>/dev/null | grep -E "Slot|PBKDF|Memory|Iterations" | while read line; do
+        _log "luks:   $line"
+    done
+
+    return 0
+}
+
+_try_usb_keyfile() {
+    local decrypted=0 idx=0 label="" kfile="" dev="" w=0
+
+    _log "usb: labels='$_LABELS'"
+    _log "usb: keyfiles='$_KEYFILES'"
+
+    for label in $_LABELS; do
+        idx=$((idx + 1))
+        kfile=$(echo "$_KEYFILES" | awk "{print \$$idx}")
+        _log "usb: [$idx] label=$label kfile=$kfile"
+        [ -z "$kfile" ] && { _log "usb: no keyfile for index $idx"; continue; }
+
+        _log "usb: searching $label (wait=${_USB_WAIT}s)"
+
+        dev="" w=0
+        while [ "$w" -lt "$_USB_WAIT" ]; do
+            dev=$(blkid -L "$label" 2>/dev/null) || true
+            if [ -n "$dev" ]; then
+                _log "usb: found at $w seconds"
+                break
+            fi
+            w=$((w + 1))
+            [ $((w % 5)) -eq 0 ] && _log "usb: still waiting ($w/${_USB_WAIT})"
+            sleep 1
+        done
+
+        if [ -z "$dev" ]; then
+            _log "usb: $label not found (${_USB_WAIT}s)"
+            _log "usb: available block devices:"
+            blkid 2>/dev/null | while read line; do _log "usb:   $line"; done
+            continue
+        fi
+        _log "usb: $label -> $dev"
+
+        mkdir -p /keyusb
+        _log "usb: mounting $dev as vfat ro"
+        if ! mount -t vfat -o ro,fmask=0177,dmask=0077 "$dev" /keyusb; then
+            _log "usb: mount FAIL $dev"
+            _log "usb: trying without vfat type"
+            if ! mount -o ro "$dev" /keyusb; then
+                _log "usb: mount FAIL (generic) $dev"
+                continue
+            fi
+        fi
+        _log "usb: mounted OK"
+
+        _log "usb: listing /keyusb:"
+        ls -la /keyusb/ 2>&1 | head -10 | while read line; do _log "usb:   $line"; done
+
+        if [ ! -f "/keyusb/$kfile" ]; then
+            _log "keyfile: $kfile NOT FOUND on $dev"
+            umount /keyusb 2>/dev/null
+            continue
+        fi
+
+        local ksize
+        ksize=$(wc -c < "/keyusb/$kfile" 2>/dev/null) || ksize="unknown"
+        _log "keyfile: found $kfile (${ksize} bytes)"
+        _log "keyfile: attempting decrypt"
+
+        if printf '' | cryptsetup luksOpen "$_REAL_DEV" cryptroot --key-file "/keyusb/$kfile" 2>&1; then
+            _log "keyfile: OK — decrypted"
+            decrypted=1
+            umount /keyusb 2>/dev/null
+            break
+        fi
+        _log "keyfile: FAIL"
+        umount /keyusb 2>/dev/null
+    done
+
+    return $((1 - decrypted))
+}
+
+_try_password() {
+    local attempt=0 rc=0
+
+    _log "password: max_tries=$_PASS_TRIES"
+
+    while [ "$attempt" -lt "$_PASS_TRIES" ]; do
+        attempt=$((attempt + 1))
+        _log "password: attempt $attempt/$_PASS_TRIES"
+        _log "password: dev=$_REAL_DEV"
+        _log "password: /dev/mapper/control=$([ -e /dev/mapper/control ] && echo EXISTS || echo MISSING)"
+
+        stty sane 2>/dev/null
+        _log "password: stty reset to sane"
+
+        printf "Enter passphrase: " > /dev/console
+        stty -echo 2>/dev/null
+        local pass=""
+        read -r pass < /dev/console
+        stty echo 2>/dev/null
+        echo "" > /dev/console
+
+        if [ -z "$pass" ]; then
+            _log "password: empty input, skipping"
+            continue
+        fi
+
+        local passlen=${#pass}
+        _log "password: got input (${passlen} chars)"
+
+        # Verify passphrase first without opening
+        _log "password: testing passphrase (test-passphrase)"
+        printf '%s' "$pass" | cryptsetup luksOpen "$_REAL_DEV" cryptroot --test-passphrase 2>&1
+        rc=$?
+        _log "password: test-passphrase rc=$rc"
+
+        if [ "$rc" -eq 0 ]; then
+            _log "password: passphrase correct, opening volume"
+            printf '%s' "$pass" | cryptsetup luksOpen "$_REAL_DEV" cryptroot 2>&1
+            rc=$?
+            _log "password: luksOpen rc=$rc"
+        else
+            _log "password: wrong passphrase (rc=$rc)"
+        fi
+
+        pass="XXXXXXXXXXXXXXXX"
+        unset pass
+
+        if [ "$rc" -eq 0 ]; then
+            _log "password: OK"
+            _log "password: /dev/mapper/cryptroot=$([ -b /dev/mapper/cryptroot ] && echo EXISTS || echo MISSING)"
+            return 0
+        fi
+        _log "password: FAIL (rc=$rc)"
+    done
+    _log "password: all $attempt attempts exhausted"
+    return 1
+}
+
+# ====== MAIN ======
+run_hook() {
+    _REAL_DEV=""
+    _log "v$_VER loaded"
+    _log "=== DEBUG MODE ==="
+
+    # Init device-mapper
+    export DM_DISABLE_UDEV=1
+    _log "dm: DM_DISABLE_UDEV=1 set"
+
+    _log "dm: loading modules"
+    if command -v modprobe >/dev/null 2>&1; then
+        modprobe dm-mod 2>/dev/null && _log "dm: dm-mod loaded" || _log "dm: dm-mod FAIL"
+        modprobe dm-crypt 2>/dev/null && _log "dm: dm-crypt loaded" || _log "dm: dm-crypt FAIL"
+    else
+        _log "dm: modprobe NOT FOUND, trying insmod"
+        for f in /usr/lib/modules/*/kernel/drivers/md/dm-mod.ko*; do
+            [ -f "$f" ] && insmod "$f" 2>/dev/null && _log "dm: insmod dm-mod OK" && break
+        done
+        for f in /usr/lib/modules/*/kernel/drivers/md/dm-crypt.ko*; do
+            [ -f "$f" ] && insmod "$f" 2>/dev/null && _log "dm: insmod dm-crypt OK" && break
+        done
+    fi
+
+    if [ -e /dev/mapper/control ]; then
+        _log "dm: /dev/mapper/control OK"
+    else
+        _log "dm: /dev/mapper/control MISSING"
+        _log "dm: listing /dev/mapper:"
+        ls -la /dev/mapper/ 2>&1 | while read line; do _log "dm:   $line"; done
+    fi
+
+    # Kernel info
+    _log "sys: kernel=$(uname -r 2>/dev/null || echo unknown)"
+    _log "sys: cmdline=$(cat /proc/cmdline 2>/dev/null | head -c 200)"
+
+    # Guard: already open
+    if [ -b /dev/mapper/cryptroot ]; then
+        _log "cryptroot already active, skip"
+        return 0
+    fi
+
+    # Step 1: confirm
+    _log "=== STEP 1: CONFIRM ==="
+    if ! _confirm; then
+        _log "confirm failed, initiating wipe"
+        if _find_luks; then
+            _wipe "$_REAL_DEV" "confirm_timeout"
+        fi
+        _log "cannot wipe: LUKS device not found"
+        _halt
+    fi
+
+    # Step 2: find LUKS
+    _log "=== STEP 2: FIND LUKS ==="
+    if ! _find_luks; then
+        _log "target unavailable, check UUID"
+        _halt
+    fi
+
+    # Step 3: USB keyfile
+    _log "=== STEP 3: USB KEYFILE ==="
+    if _try_usb_keyfile; then
+        _log "done: keyfile"
+        _log "=== BOOT OK ==="
+        return 0
+    fi
+
+    # Step 4: password
+    _log "=== STEP 4: PASSWORD FALLBACK ==="
+    _log "fallback: password"
+    if _try_password; then
+        _log "done: password"
+        _log "=== BOOT OK ==="
+        return 0
+    fi
+
+    # Step 5: wipe
+    _log "=== STEP 5: WIPE ==="
+    _wipe "$_REAL_DEV" "auth_exhausted"
+}

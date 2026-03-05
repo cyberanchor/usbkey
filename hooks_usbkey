@@ -1,0 +1,267 @@
+#!/usr/bin/ash
+# usbkey hook v4.0 for mkinitcpio
+# Hardened LUKS unlock via USB keyfile with nuke-on-fail
+# Arch Linux | busybox ash | cryptsetup 2.8+
+#
+# Replaces the standard 'encrypt' hook entirely.
+# Requires: dm-mod, dm-crypt, vfat, usb_storage modules
+# Install:  /etc/initcpio/hooks/usbkey
+
+_VER="4.1"
+
+# -- Config: USB labels and keyfile names (space-separated, matched by index) --
+_LABELS="VIDEO_USB1 BACKUP_USB2"
+_KEYFILES="DSC_0001.jpg IMG_0042.jpg"
+_UUID="YOUR-LUKS-UUID-HERE"
+
+# -- Config: behavior --
+_USB_WAIT=10        # seconds to wait for each USB label
+_UUID_WAIT=5        # seconds to wait for LUKS UUID symlink
+_PASS_TRIES=3       # password attempts before wipe
+_CONFIRM_SEC=10     # confirm timeout in seconds
+_CONFIRM_KEYS=3     # keypresses required to confirm boot
+
+# -- Logging --
+_log() { echo "[usbkey] $1"; }
+
+# -- Halt: infinite loop (busybox has no sleep infinity) --
+_halt() {
+    _log "HALT"
+    while :; do sleep 3600; done
+}
+
+# -- Wipe: destroy LUKS header, cleanup, halt --
+_wipe() {
+    local dev="$1" reason="$2"
+    _log "WIPE: reason=$reason dev=$dev"
+    cryptsetup luksErase --batch-mode "$dev"
+    local rc=$?
+    _log "WIPE: luksErase rc=$rc"
+    [ "$rc" -ne 0 ] && _log "WIPE: FAILED — header may be intact"
+    umount /keyusb 2>/dev/null
+    _halt
+}
+
+# -- Confirm: require N keypresses within T seconds --
+# Skips if no input devices detected (prevents false wipe without keyboard)
+_confirm() {
+    local needed="$_CONFIRM_KEYS" timeout="$_CONFIRM_SEC"
+    local count=0 elapsed=0 key=""
+
+    # Safety: skip confirm if no keyboard present
+    local has_input=0
+    if [ -d /sys/class/input ]; then
+        for ev in /sys/class/input/event*; do
+            [ -e "$ev" ] && has_input=1 && break
+        done
+    fi
+    if [ "$has_input" -eq 0 ]; then
+        _log "confirm: no input devices, skipping"
+        return 0
+    fi
+
+    _log "confirm: press $needed keys within ${timeout}s"
+
+    local stty_save=""
+    stty_save=$(stty -g 2>/dev/null) || true
+    stty -icanon -echo min 0 time 0 2>/dev/null || true
+
+    while [ "$elapsed" -lt "$timeout" ] && [ "$count" -lt "$needed" ]; do
+        local left=$((timeout - elapsed))
+        printf "\r[usbkey] confirm: %d/%d (%ds) " "$count" "$needed" "$left"
+
+        key=""
+        if read -t 1 -n 1 key 2>/dev/null; then
+            :
+        else
+            key=$(dd bs=1 count=1 2>/dev/null) || true
+            sleep 1
+        fi
+        [ -n "$key" ] && count=$((count + 1))
+        elapsed=$((elapsed + 1))
+    done
+
+    # Restore terminal
+    if [ -n "$stty_save" ]; then
+        stty "$stty_save" 2>/dev/null || true
+    else
+        stty icanon echo 2>/dev/null || true
+    fi
+    echo ""
+
+    if [ "$count" -ge "$needed" ]; then
+        _log "confirm: OK"
+        return 0
+    fi
+    _log "confirm: TIMEOUT ($count/$needed)"
+    return 1
+}
+
+# -- Find LUKS device by UUID --
+_find_luks() {
+    local dev_path="/dev/disk/by-uuid/$_UUID"
+    local w=0
+
+    while [ "$w" -lt "$_UUID_WAIT" ]; do
+        [ -L "$dev_path" ] && break
+        w=$((w + 1))
+        _log "luks: waiting for UUID ($w/${_UUID_WAIT})"
+        sleep 1
+    done
+
+    if [ ! -L "$dev_path" ]; then
+        _log "luks: UUID $_UUID not found after ${_UUID_WAIT}s"
+        return 1
+    fi
+
+    _REAL_DEV=$(readlink -f "$dev_path" 2>/dev/null)
+    if [ -z "$_REAL_DEV" ] || [ ! -b "$_REAL_DEV" ]; then
+        _log "luks: cannot resolve $dev_path"
+        return 1
+    fi
+
+    if ! cryptsetup isLuks "$_REAL_DEV" 2>/dev/null; then
+        _log "luks: $_REAL_DEV not LUKS"
+        return 1
+    fi
+
+    local ltype="LUKS1"
+    cryptsetup isLuks --type luks2 "$_REAL_DEV" 2>/dev/null && ltype="LUKS2"
+    _log "luks: $_REAL_DEV ($ltype)"
+    return 0
+}
+
+# -- Try USB keyfile(s) --
+_try_usb_keyfile() {
+    local decrypted=0 idx=0 label="" kfile="" dev="" w=0
+
+    for label in $_LABELS; do
+        idx=$((idx + 1))
+        kfile=$(echo "$_KEYFILES" | awk "{print \$$idx}")
+        [ -z "$kfile" ] && continue
+
+        _log "usb: searching $label"
+
+        dev="" w=0
+        while [ "$w" -lt "$_USB_WAIT" ]; do
+            dev=$(blkid -L "$label" 2>/dev/null) || true
+            [ -n "$dev" ] && break
+            w=$((w + 1))
+            sleep 1
+        done
+
+        if [ -z "$dev" ]; then
+            _log "usb: $label not found (${_USB_WAIT}s)"
+            continue
+        fi
+        _log "usb: $label -> $dev"
+
+        mkdir -p /keyusb
+        if ! mount -t vfat -o ro,fmask=0177,dmask=0077 "$dev" /keyusb; then
+            _log "usb: mount FAIL $dev"
+            continue
+        fi
+
+        if [ ! -f "/keyusb/$kfile" ]; then
+            _log "keyfile: $kfile not on $dev"
+            umount /keyusb 2>/dev/null
+            continue
+        fi
+
+        _log "keyfile: trying $kfile"
+        if printf '' | cryptsetup luksOpen "$_REAL_DEV" cryptroot --key-file "/keyusb/$kfile" 2>&1; then
+            _log "keyfile: OK"
+            decrypted=1
+            umount /keyusb 2>/dev/null
+            break
+        fi
+        _log "keyfile: FAIL"
+        umount /keyusb 2>/dev/null
+    done
+
+    return $((1 - decrypted))
+}
+
+# -- Password fallback --
+# Reads password manually and feeds via pipe to avoid cryptsetup stdin hang
+_try_password() {
+    local attempt=0 rc=0
+
+    while [ "$attempt" -lt "$_PASS_TRIES" ]; do
+        attempt=$((attempt + 1))
+        _log "password: $attempt/$_PASS_TRIES"
+
+        stty sane 2>/dev/null
+        printf "Enter passphrase: " > /dev/console
+        stty -echo 2>/dev/null
+        local pass=""
+        read -r pass < /dev/console
+        stty echo 2>/dev/null
+        echo "" > /dev/console
+
+        if [ -z "$pass" ]; then
+            _log "password: empty"
+            continue
+        fi
+
+        printf '%s' "$pass" | cryptsetup luksOpen "$_REAL_DEV" cryptroot 2>&1
+        rc=$?
+        pass="XXXXXXXXXXXXXXXX"
+        unset pass
+
+        if [ "$rc" -eq 0 ]; then
+            _log "password: OK"
+            return 0
+        fi
+        _log "password: FAIL"
+    done
+    return 1
+}
+
+# ====== MAIN ======
+run_hook() {
+    _REAL_DEV=""
+    _log "v$_VER loaded"
+
+    # Init device-mapper subsystem
+    export DM_DISABLE_UDEV=1
+    modprobe -q dm-mod 2>/dev/null
+    modprobe -q dm-crypt 2>/dev/null
+
+    # Guard: already open
+    if [ -b /dev/mapper/cryptroot ]; then
+        _log "cryptroot already active, skip"
+        return 0
+    fi
+
+    # Step 1: confirm human presence
+    if ! _confirm; then
+        if _find_luks; then
+            _wipe "$_REAL_DEV" "confirm_timeout"
+        fi
+        _log "cannot wipe: LUKS device not found"
+        _halt
+    fi
+
+    # Step 2: find LUKS
+    if ! _find_luks; then
+        _log "target unavailable, check UUID"
+        _halt
+    fi
+
+    # Step 3: try USB keyfile(s)
+    if _try_usb_keyfile; then
+        _log "done: keyfile"
+        return 0
+    fi
+
+    # Step 4: password
+    _log "fallback: password"
+    if _try_password; then
+        _log "done: password"
+        return 0
+    fi
+
+    # Step 5: all failed -> wipe
+    _wipe "$_REAL_DEV" "auth_exhausted"
+}
