@@ -1,11 +1,5 @@
 #!/usr/bin/ash
-# usbkey hook v4.0 for mkinitcpio
-# Hardened LUKS unlock via USB keyfile with nuke-on-fail
-# Arch Linux | busybox ash | cryptsetup 2.8+
-#
-# Replaces the standard 'encrypt' hook entirely.
-# Requires: dm-mod, dm-crypt, vfat, usb_storage modules
-# Install:  /etc/initcpio/hooks/usbkey
+# usbkey hook v4.1 for mkinitcpio
 
 _VER="4.1"
 
